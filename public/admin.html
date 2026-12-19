@@ -88,7 +88,7 @@
         <button class="btn btn-sm" id="reclassify-all" type="button">重新分类</button>
       </div>
 
-      <div class="banner info" id="notice" hidden></div>
+      <div class="toast" id="notice" role="status" aria-live="polite" hidden></div>
 
       <div class="toolbar">
         <input class="search-input" id="search" type="search" placeholder="搜索内容、摘要、模块、联系方式…" aria-label="搜索反馈">
@@ -137,6 +137,18 @@
         <button class="btn btn-ghost btn-sm" id="next-page" type="button">下一页</button>
       </div>
     </main>
+  </div>
+
+  <!-- 确认弹窗 -->
+  <div class="modal-mask" id="modal" hidden>
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-text">
+      <h3 id="modal-title"></h3>
+      <p id="modal-text"></p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost btn-sm" id="modal-cancel" type="button">取消</button>
+        <button class="btn btn-ink btn-sm" id="modal-ok" type="button">确定</button>
+      </div>
+    </div>
   </div>
 </body>
 </html>

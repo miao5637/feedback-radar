@@ -54,6 +54,11 @@
     prevPage: $("prev-page"),
     nextPage: $("next-page"),
     pageInfo: $("page-info"),
+    modal: $("modal"),
+    modalTitle: $("modal-title"),
+    modalText: $("modal-text"),
+    modalOk: $("modal-ok"),
+    modalCancel: $("modal-cancel"),
   };
 
   const state = {
@@ -119,12 +124,80 @@
   function setNotice(text, isError = false) {
     clearTimeout(state.noticeTimer);
     els.notice.textContent = text;
-    els.notice.className = "banner" + (isError ? "" : " info");
+    els.notice.className = "toast" + (isError ? " toast-error" : "");
     els.notice.hidden = false;
     state.noticeTimer = setTimeout(() => {
       els.notice.hidden = true;
-    }, isError ? 8000 : 4500);
+    }, isError ? 6000 : 3500);
   }
+
+  els.notice.addEventListener("click", () => {
+    clearTimeout(state.noticeTimer);
+    els.notice.hidden = true;
+  });
+
+  // ---------- 确认弹窗（替代原生 window.confirm） ----------
+
+  const modal = { resolve: null, lastFocus: null };
+
+  function closeModal(result) {
+    els.modal.hidden = true;
+    const resolve = modal.resolve;
+    modal.resolve = null;
+    const lastFocus = modal.lastFocus;
+    modal.lastFocus = null;
+    if (lastFocus && typeof lastFocus.focus === "function" && document.contains(lastFocus)) {
+      lastFocus.focus();
+    }
+    if (resolve) resolve(result);
+  }
+
+  function confirmDialog({ title, message, confirmText = "确定", cancelText = "取消", danger = false }) {
+    if (modal.resolve) closeModal(false);
+    els.modalTitle.textContent = title;
+    els.modalText.textContent = message;
+    els.modalOk.textContent = confirmText;
+    els.modalCancel.textContent = cancelText;
+    els.modalOk.className = "btn btn-sm " + (danger ? "btn-danger-solid" : "btn-ink");
+    modal.lastFocus = document.activeElement;
+    els.modal.hidden = false;
+    // 危险操作默认把焦点放在“取消”上，避免误按回车
+    (danger ? els.modalCancel : els.modalOk).focus();
+    return new Promise((resolve) => {
+      modal.resolve = resolve;
+    });
+  }
+
+  els.modalOk.addEventListener("click", () => closeModal(true));
+  els.modalCancel.addEventListener("click", () => closeModal(false));
+  els.modal.addEventListener("click", (event) => {
+    if (event.target === els.modal) closeModal(false);
+  });
+  els.modal.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeModal(false);
+      return;
+    }
+    if (event.key === "Tab") {
+      const focusables = [els.modalCancel, els.modalOk];
+      const index = focusables.indexOf(document.activeElement);
+      event.preventDefault();
+      const next = (index + (event.shiftKey ? -1 : 1) + focusables.length) % focusables.length;
+      focusables[next].focus();
+    }
+  });
+
+  // Esc 收起已展开的详情；有未保存修改时不响应，避免误丢内容
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!els.modal.hidden || els.appView.hidden) return;
+    if (state.expanded.size === 0 || state.dirty) return;
+    state.expanded.clear();
+    state.focusInDetail = false;
+    renderList();
+  });
 
   async function api(path, options = {}) {
     const response = await fetch(path, {
@@ -325,9 +398,14 @@
 
   // ---------- 渲染：列表 ----------
 
-  function toggleExpanded(id) {
+  async function toggleExpanded(id) {
     if (state.dirty) {
-      const ok = window.confirm("当前展开的卡片里有还没保存的修改，确定要切换吗？");
+      const ok = await confirmDialog({
+        title: "放弃未保存的修改？",
+        message: "当前展开的卡片里有还没保存的修改，切换后会丢失。",
+        confirmText: "放弃并切换",
+        danger: true,
+      });
       if (!ok) return;
       state.dirty = false;
     }
@@ -356,6 +434,7 @@
     const expanded = state.expanded.has(item.id);
     const card = el("article", "card");
 
+    // 头部只放核心标签；情绪、模块、相似、负责人、人工校准等次要标签在窄屏折叠进正文
     const head = el("div", "card-head");
     if (item.ai_status === "failed" && !item.human_edited) {
       head.append(el("span", "pill ai-failed", "AI 失败"));
@@ -367,16 +446,30 @@
     if (item.priority) {
       head.append(el("span", "pill pri-" + item.priority, PRIORITY_LABELS[item.priority] || item.priority));
     }
-    if (item.sentiment) {
-      head.append(el("span", "pill sent-" + item.sentiment, SENTIMENT_LABELS[item.sentiment] || item.sentiment));
-    }
-    if (item.module) head.append(el("span", "pill", "# " + item.module));
-    if (item.similar_count > 1) head.append(el("span", "pill similar", "相似 ×" + item.similar_count));
-    if (item.assignee) head.append(el("span", "pill assignee-pill", "负责人：" + item.assignee));
-    if (item.human_edited) head.append(el("span", "pill edited", "已人工校准"));
 
-    head.append(el("span", "spacer"));
-    head.append(el("span", "card-time", "#" + pad4(item.id) + " · " + formatTime(item.created_at)));
+    const secondary = [];
+    if (item.sentiment) {
+      const cls = "sent-" + item.sentiment;
+      const text = SENTIMENT_LABELS[item.sentiment] || item.sentiment;
+      head.append(el("span", "pill opt " + cls, text));
+      secondary.push([cls, text]);
+    }
+    if (item.module) {
+      head.append(el("span", "pill opt", "# " + item.module));
+      secondary.push(["", "# " + item.module]);
+    }
+    if (item.similar_count > 1) {
+      head.append(el("span", "pill opt similar", "相似 ×" + item.similar_count));
+      secondary.push(["similar", "相似 ×" + item.similar_count]);
+    }
+    if (item.assignee) {
+      head.append(el("span", "pill opt assignee-pill", "负责人：" + item.assignee));
+      secondary.push(["assignee-pill", "负责人：" + item.assignee]);
+    }
+    if (item.human_edited) {
+      head.append(el("span", "pill opt edited", "已人工校准"));
+      secondary.push(["edited", "已人工校准"]);
+    }
 
     const statusSelect = makeSelect(
       STATUSES.map((status) => [status, STATUS_LABELS[status]]),
@@ -386,7 +479,11 @@
     statusSelect.className = "status-select";
     statusSelect.addEventListener("click", (event) => event.stopPropagation());
     statusSelect.addEventListener("change", () => updateStatus(item.id, statusSelect.value));
-    head.append(statusSelect);
+
+    const tail = el("div", "card-tail");
+    tail.append(el("span", "card-time", "#" + pad4(item.id) + " · " + formatTime(item.created_at)));
+    tail.append(statusSelect);
+    head.append(tail);
 
     head.addEventListener("click", () => toggleExpanded(item.id));
 
@@ -398,6 +495,13 @@
       tags.append(el("span", "pill", "置信度 " + Math.round(Number(item.confidence) * 100) + "%"));
       if (item.source) tags.append(el("span", "pill", "来源：" + item.source));
       body.append(tags);
+    }
+    if (secondary.length > 0) {
+      const more = el("div", "card-tags card-more");
+      for (const [cls, text] of secondary) {
+        more.append(el("span", "pill" + (cls ? " " + cls : ""), text));
+      }
+      body.append(more);
     }
     const expandBtn = el("button", "expand-btn", expanded ? "收起详情 ▴" : "展开详情 ▾");
     expandBtn.type = "button";
@@ -545,7 +649,13 @@
       const clearContactBtn = el("button", "btn btn-ghost btn-sm", "清除联系方式");
       clearContactBtn.type = "button";
       clearContactBtn.addEventListener("click", async () => {
-        if (!window.confirm("确定清除这条反馈的联系方式吗？清除后无法恢复。")) return;
+        const ok = await confirmDialog({
+          title: "清除联系方式？",
+          message: "将永久清除反馈 #" + pad4(item.id) + " 的联系方式，清除后无法恢复。",
+          confirmText: "清除",
+          danger: true,
+        });
+        if (!ok) return;
         clearContactBtn.disabled = true;
         try {
           await api("/api/admin/feedback/" + item.id, {
@@ -567,7 +677,13 @@
     const deleteBtn = el("button", "btn btn-danger btn-sm", "删除");
     deleteBtn.type = "button";
     deleteBtn.addEventListener("click", async () => {
-      if (!window.confirm("确定删除反馈 #" + pad4(item.id) + " 吗？删除后无法恢复。")) return;
+      const ok = await confirmDialog({
+        title: "删除这条反馈？",
+        message: "将永久删除反馈 #" + pad4(item.id) + " 及其处理记录，删除后无法恢复。",
+        confirmText: "删除",
+        danger: true,
+      });
+      if (!ok) return;
       deleteBtn.disabled = true;
       try {
         await api("/api/admin/feedback/" + item.id, { method: "DELETE" });
@@ -632,9 +748,12 @@
     rerunBtn.addEventListener("click", async () => {
       let force = false;
       if (item.human_edited) {
-        const ok = window.confirm(
-          "这条反馈已经人工校准过，重新分析会覆盖人工修改的标签和摘要。\n\n确定要覆盖吗？",
-        );
+        const ok = await confirmDialog({
+          title: "覆盖人工校准？",
+          message: "这条反馈已经人工校准过，重新分析会覆盖人工修改的标签和摘要。",
+          confirmText: "覆盖并重新分析",
+          danger: true,
+        });
         if (!ok) return;
         force = true;
       }

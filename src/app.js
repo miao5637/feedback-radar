@@ -498,6 +498,61 @@ export function createApp({ db, config, classify = defaultClassify, notify, logg
     return { total, status, category, priority, ai, highOpen };
   }
 
+  // ---------- 公开的动态数据 ----------
+
+  const PUBLIC_ANALYSIS_TTL_MS = 24 * 3600 * 1000;
+
+  /** 提交回执轮询用：只返回分诊标签与摘要，不含原文与联系方式；仅限 24 小时内提交的记录 */
+  function handlePublicAnalysis(res, id) {
+    const row = db
+      .prepare(
+        `SELECT ai_status, category, sentiment, priority, module, summary, created_at
+           FROM feedback WHERE id = ?`,
+      )
+      .get(id);
+    const expired =
+      !row || String(row.created_at) < new Date(Date.now() - PUBLIC_ANALYSIS_TTL_MS).toISOString();
+    if (expired) throw new HttpError(404, "反馈不存在或已超过查询时限");
+    const done = row.ai_status === "done";
+    return sendJson(res, 200, {
+      status: row.ai_status,
+      analysis: done
+        ? {
+            category: row.category,
+            categoryLabel: CATEGORY_TEXT[row.category] || "其他",
+            priority: row.priority,
+            priorityLabel: PRIORITY_TEXT[row.priority] || "",
+            module: row.module || null,
+            summary: row.summary || null,
+          }
+        : null,
+    });
+  }
+
+  /** 首页“最近解决”：只公开已解决条目的类型、模块与 AI 摘要，不含原文与联系方式 */
+  function handlePublicRecent(res) {
+    const rows = db
+      .prepare(
+        `SELECT category, priority, module, summary, updated_at
+           FROM feedback
+          WHERE status = 'resolved' AND ai_status = 'done'
+            AND summary IS NOT NULL AND summary <> ''
+          ORDER BY updated_at DESC, id DESC
+          LIMIT 4`,
+      )
+      .all();
+    return sendJson(res, 200, {
+      items: rows.map((row) => ({
+        category: row.category,
+        categoryLabel: CATEGORY_TEXT[row.category] || "其他",
+        priority: row.priority,
+        module: row.module || null,
+        summary: row.summary,
+        resolvedAt: row.updated_at,
+      })),
+    });
+  }
+
   // ---------- 路由 ----------
 
   async function handleCreateFeedback(req, res) {
@@ -893,6 +948,16 @@ export function createApp({ db, config, classify = defaultClassify, notify, logg
     if (pathname === "/api/feedback") {
       if (method !== "POST") throw new HttpError(405, "不支持的请求方法");
       return handleCreateFeedback(req, res);
+    }
+
+    if (pathname === "/api/public/recent" && method === "GET") {
+      return handlePublicRecent(res);
+    }
+
+    const publicAnalysis = pathname.match(/^\/api\/feedback\/(\d+)\/analysis$/);
+    if (publicAnalysis) {
+      if (method !== "GET") throw new HttpError(405, "不支持的请求方法");
+      return handlePublicAnalysis(res, Number(publicAnalysis[1]));
     }
 
     if (pathname === "/api/admin/login") {

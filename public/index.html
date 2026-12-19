@@ -36,6 +36,10 @@
           <li><strong id="stat-total">—</strong><span>已收集</span></li>
           <li><strong id="stat-handled">—</strong><span>已处理</span></li>
         </ul>
+        <div class="recent" id="recent" hidden>
+          <h2>最近解决</h2>
+          <ul class="recent-list" id="recent-list"></ul>
+        </div>
       </div>
 
       <section class="panel" aria-label="反馈表单">
@@ -69,8 +73,9 @@
         <div class="receipt" id="receipt" hidden>
           <div class="check" aria-hidden="true">✓</div>
           <h2>已经收到你的反馈</h2>
-          <p>AI 会尽快完成分析，产品同学也会看到它。</p>
           <div class="ticket" id="ticket-no">#0000</div>
+          <div class="receipt-tags" id="receipt-tags" hidden></div>
+          <p class="receipt-status" id="receipt-status">AI 正在分析这条反馈…</p>
           <div>
             <button class="btn btn-ghost" id="again-btn" type="button">再写一条</button>
           </div>

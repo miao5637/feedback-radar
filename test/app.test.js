@@ -662,3 +662,93 @@ test("高优先提醒：AI 判为高优先时触发通知并写入时间线，�
     },
   );
 });
+
+// ---------- 首页动态与提交回执 ----------
+
+test("提交回执：公开分诊接口返回标签与摘要，不泄露原文与联系方式", async () => {
+  await withServer({}, async ({ base, app }) => {
+    const created = await (
+      await submit(base, "导出按钮点了没反应", { contact: "user@example.com", ip: "10.10.0.1" })
+    ).json();
+    await app.waitForIdle();
+
+    const res = await fetch(base + "/api/feedback/" + created.id + "/analysis");
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.status, "done");
+    assert.equal(data.analysis.category, "bug");
+    assert.equal(data.analysis.categoryLabel, "功能故障");
+    assert.equal(data.analysis.priority, "medium");
+    assert.equal(data.analysis.priorityLabel, "中优先");
+    assert.equal(data.analysis.module, "数据导出");
+    assert.equal(typeof data.analysis.summary, "string");
+    const raw = JSON.stringify(data);
+    assert.equal(raw.includes("user@example.com"), false);
+    assert.equal(raw.includes("导出按钮点了没反应"), false);
+
+    assert.equal((await fetch(base + "/api/feedback/99999/analysis")).status, 404);
+    assert.equal(
+      (await fetch(base + "/api/feedback/" + created.id + "/analysis", { method: "POST" })).status,
+      405,
+    );
+  });
+});
+
+test("提交回执：AI 尚未完成时返回 pending 且不带分析结果", async () => {
+  const slow = async (content) => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return goodResult(content);
+  };
+  await withServer({ classify: slow }, async ({ base, app }) => {
+    const created = await (await submit(base, "加载很慢", { ip: "10.10.0.2" })).json();
+    const res = await fetch(base + "/api/feedback/" + created.id + "/analysis");
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.status, "pending");
+    assert.equal(data.analysis, null);
+    await app.waitForIdle();
+  });
+});
+
+test("首页最近解决：只公开已解决的摘要，按时间倒序、最多 4 条且不含原文与联系方式", async () => {
+  await withServer({}, async ({ base, app }) => {
+    const cookie = await login(base);
+    const headers = { Cookie: cookie, "Content-Type": "application/json" };
+    const ids = [];
+    for (let i = 0; i < 5; i += 1) {
+      const created = await (
+        await submit(base, "反馈内容" + i + " secret-marker", {
+          contact: "u" + i + "@example.com",
+          ip: "10.11.0." + (i + 1),
+        })
+      ).json();
+      ids.push(created.id);
+    }
+    await app.waitForIdle();
+
+    // 留第 3 条（i=2）保持待处理，其余标记为已解决
+    for (let i = 0; i < 5; i += 1) {
+      if (i === 2) continue;
+      const res = await fetch(base + "/api/admin/feedback/" + ids[i], {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ status: "resolved" }),
+      });
+      assert.equal(res.status, 200);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+
+    const data = await (await fetch(base + "/api/public/recent")).json();
+    assert.equal(data.items.length, 4);
+    assert.ok(data.items[0].summary.startsWith("导出按钮点击无反应（反馈内容4"));
+    assert.equal(data.items[0].categoryLabel, "功能故障");
+    assert.equal(data.items[0].module, "数据导出");
+    assert.equal(typeof data.items[0].resolvedAt, "string");
+    assert.equal("id" in data.items[0], false);
+
+    const raw = JSON.stringify(data);
+    assert.equal(raw.includes("@example.com"), false);
+    assert.equal(raw.includes("secret-marker"), false);
+    assert.equal(raw.includes("反馈内容2"), false);
+  });
+});
