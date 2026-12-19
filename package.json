@@ -1,6 +1,6 @@
 {
   "name": "feedback-radar",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "private": true,
   "description": "反馈雷达 · AI 驱动的用户反馈分诊台",
   "type": "module",
@@ -10,6 +10,8 @@
   "scripts": {
     "start": "node --no-warnings server.js",
     "dev": "node --no-warnings --watch server.js",
-    "test": "node --no-warnings --test"
+    "test": "node --no-warnings --test",
+    "eval": "node --no-warnings eval/run.js",
+    "backup": "node --no-warnings scripts/backup.js"
   }
 }
