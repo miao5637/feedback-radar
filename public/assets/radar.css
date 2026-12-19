@@ -600,7 +600,7 @@ select:focus {
 
 .card-body {
   padding: 10px 18px 16px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .card-title {
@@ -929,4 +929,110 @@ select:focus {
   .edit-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ---------- 补充：展开按钮、相似/负责人标签、删除、时间线、隐私提示 ---------- */
+.expand-btn {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 12px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--brand);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.expand-btn:hover {
+  text-decoration: underline;
+}
+
+.expand-btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+
+.pill.similar {
+  background: var(--purple-soft);
+  border-color: #d9c9f0;
+  color: var(--purple);
+}
+
+.pill.assignee-pill {
+  background: var(--blue-soft);
+  border-color: #c2d7f0;
+  color: var(--blue);
+}
+
+.btn-danger {
+  border-color: #e3b3a8;
+  color: #a02f1d;
+  background: var(--accent-soft);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #f6d5cd;
+}
+
+.detail .timeline-title {
+  margin-top: 20px;
+}
+
+.timeline {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0 0 0 16px;
+  border-left: 2px solid var(--line);
+  font-size: 13px;
+  color: var(--ink-soft);
+}
+
+.timeline-item {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 0 0 12px 10px;
+}
+
+.timeline-item::before {
+  content: "";
+  position: absolute;
+  left: -22px;
+  top: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--brand);
+  box-shadow: 0 0 0 2px var(--paper);
+}
+
+.timeline-time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-actor {
+  font-weight: 700;
+  color: var(--brand-deep);
+}
+
+.timeline-detail {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+.timeline-empty {
+  padding-bottom: 8px;
+  color: var(--muted);
+}
+
+.privacy-note {
+  margin: 14px 0 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
 }

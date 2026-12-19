@@ -68,6 +68,8 @@
     focusInDetail: false,
     loading: false,
     lastSignature: "",
+    pendingReload: false,
+    batchPollTimer: null,
     pollTimer: null,
     searchTimer: null,
     noticeTimer: null,
@@ -168,6 +170,7 @@
     els.updatedAt.textContent = "正在加载…";
     load();
     if (!state.pollTimer) state.pollTimer = setInterval(pollTick, 5000);
+    resumeBatch();
   }
 
   function pollTick() {
@@ -231,7 +234,10 @@
   // ---------- 加载 ----------
 
   async function load(options = {}) {
-    if (state.loading) return;
+    if (state.loading) {
+      state.pendingReload = true;
+      return;
+    }
     state.loading = true;
     try {
       const params = new URLSearchParams();
@@ -265,6 +271,10 @@
       }
     } finally {
       state.loading = false;
+      if (state.pendingReload) {
+        state.pendingReload = false;
+        load();
+      }
     }
   }
 
@@ -347,14 +357,13 @@
     const card = el("article", "card");
 
     const head = el("div", "card-head");
-    head.tabIndex = 0;
-    head.setAttribute("role", "button");
-    head.setAttribute("aria-expanded", String(expanded));
-
+    if (item.ai_status === "failed" && !item.human_edited) {
+      head.append(el("span", "pill ai-failed", "AI 失败"));
+    } else if (item.ai_status === "pending") {
+      head.append(el("span", "pill ai-pending", "AI 分析中"));
+    }
     const categoryKey = item.category || "pending";
     head.append(el("span", "pill cat-" + categoryKey, CATEGORY_LABELS[item.category] || "待分析"));
-    if (item.ai_status === "failed") head.append(el("span", "pill ai-failed", "AI 失败"));
-    else if (item.ai_status === "pending") head.append(el("span", "pill ai-pending", "AI 分析中"));
     if (item.priority) {
       head.append(el("span", "pill pri-" + item.priority, PRIORITY_LABELS[item.priority] || item.priority));
     }
@@ -362,6 +371,8 @@
       head.append(el("span", "pill sent-" + item.sentiment, SENTIMENT_LABELS[item.sentiment] || item.sentiment));
     }
     if (item.module) head.append(el("span", "pill", "# " + item.module));
+    if (item.similar_count > 1) head.append(el("span", "pill similar", "相似 ×" + item.similar_count));
+    if (item.assignee) head.append(el("span", "pill assignee-pill", "负责人：" + item.assignee));
     if (item.human_edited) head.append(el("span", "pill edited", "已人工校准"));
 
     head.append(el("span", "spacer"));
@@ -378,13 +389,6 @@
     head.append(statusSelect);
 
     head.addEventListener("click", () => toggleExpanded(item.id));
-    head.addEventListener("keydown", (event) => {
-      if (event.target !== head) return;
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        toggleExpanded(item.id);
-      }
-    });
 
     const body = el("div", "card-body");
     body.append(el("h3", "card-title", item.summary || truncate(item.content, 56)));
@@ -395,7 +399,14 @@
       if (item.source) tags.append(el("span", "pill", "来源：" + item.source));
       body.append(tags);
     }
-    body.addEventListener("click", () => toggleExpanded(item.id));
+    const expandBtn = el("button", "expand-btn", expanded ? "收起详情 ▴" : "展开详情 ▾");
+    expandBtn.type = "button";
+    expandBtn.setAttribute("aria-expanded", String(expanded));
+    expandBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleExpanded(item.id);
+    });
+    body.append(expandBtn);
 
     card.append(head, body);
     if (expanded) card.append(renderDetail(item));
@@ -497,11 +508,19 @@
     summaryInput.value = item.summary || "";
     summaryInput.setAttribute("aria-label", "摘要");
 
+    const assigneeInput = document.createElement("input");
+    assigneeInput.type = "text";
+    assigneeInput.maxLength = 30;
+    assigneeInput.value = item.assignee || "";
+    assigneeInput.placeholder = "未分配";
+    assigneeInput.setAttribute("aria-label", "负责人");
+
     editGrid.append(
       fieldWrap("类型", categorySelect),
       fieldWrap("情绪", sentimentSelect),
       fieldWrap("优先级", prioritySelect),
       fieldWrap("摘要", summaryInput),
+      fieldWrap("负责人", assigneeInput),
     );
     right.append(editGrid);
 
@@ -521,6 +540,48 @@
     const rerunBtn = el("button", "btn btn-ghost btn-sm", "重新分析");
     rerunBtn.type = "button";
     buttonRow.append(saveBtn, rerunBtn);
+
+    if (item.contact) {
+      const clearContactBtn = el("button", "btn btn-ghost btn-sm", "清除联系方式");
+      clearContactBtn.type = "button";
+      clearContactBtn.addEventListener("click", async () => {
+        if (!window.confirm("确定清除这条反馈的联系方式吗？清除后无法恢复。")) return;
+        clearContactBtn.disabled = true;
+        try {
+          await api("/api/admin/feedback/" + item.id, {
+            method: "PATCH",
+            body: JSON.stringify({ contact: null }),
+          });
+          state.dirty = false;
+          state.focusInDetail = false;
+          setNotice("已清除反馈 #" + pad4(item.id) + " 的联系方式");
+          await load({ silent: true });
+        } catch (error) {
+          clearContactBtn.disabled = false;
+          if (error.message !== "登录已失效，请重新登录") setNotice(error.message, true);
+        }
+      });
+      buttonRow.append(clearContactBtn);
+    }
+
+    const deleteBtn = el("button", "btn btn-danger btn-sm", "删除");
+    deleteBtn.type = "button";
+    deleteBtn.addEventListener("click", async () => {
+      if (!window.confirm("确定删除反馈 #" + pad4(item.id) + " 吗？删除后无法恢复。")) return;
+      deleteBtn.disabled = true;
+      try {
+        await api("/api/admin/feedback/" + item.id, { method: "DELETE" });
+        state.dirty = false;
+        state.focusInDetail = false;
+        state.expanded.delete(item.id);
+        setNotice("已删除反馈 #" + pad4(item.id));
+        await load({ silent: true });
+      } catch (error) {
+        deleteBtn.disabled = false;
+        if (error.message !== "登录已失效，请重新登录") setNotice(error.message, true);
+      }
+    });
+    buttonRow.append(deleteBtn);
     right.append(buttonRow);
 
     saveBtn.addEventListener("click", async () => {
@@ -530,10 +591,26 @@
         summaryInput.focus();
         return;
       }
-      const patch = { summary, note: noteInput.value.trim() };
-      if (categorySelect.value) patch.category = categorySelect.value;
-      if (sentimentSelect.value) patch.sentiment = sentimentSelect.value;
-      if (prioritySelect.value) patch.priority = prioritySelect.value;
+      // 只提交真正发生变化的字段，避免“打开就点保存”被误标为人工校准
+      const patch = {};
+      const nextCategory = categorySelect.value || null;
+      const nextSentiment = sentimentSelect.value || null;
+      const nextPriority = prioritySelect.value || null;
+      if (nextCategory !== (item.category || null)) patch.category = nextCategory;
+      if (nextSentiment !== (item.sentiment || null)) patch.sentiment = nextSentiment;
+      if (nextPriority !== (item.priority || null)) patch.priority = nextPriority;
+      if (summary !== (item.summary || "")) patch.summary = summary;
+      const assignee = assigneeInput.value.trim();
+      if (assignee !== (item.assignee || "")) patch.assignee = assignee === "" ? null : assignee;
+      const note = noteInput.value.trim();
+      if (note !== (item.note || "")) patch.note = note;
+
+      if (Object.keys(patch).length === 0) {
+        state.dirty = false;
+        state.focusInDetail = false;
+        setNotice("没有需要保存的修改");
+        return;
+      }
 
       saveBtn.disabled = true;
       try {
@@ -553,10 +630,21 @@
     });
 
     rerunBtn.addEventListener("click", async () => {
+      let force = false;
+      if (item.human_edited) {
+        const ok = window.confirm(
+          "这条反馈已经人工校准过，重新分析会覆盖人工修改的标签和摘要。\n\n确定要覆盖吗？",
+        );
+        if (!ok) return;
+        force = true;
+      }
       rerunBtn.disabled = true;
       rerunBtn.textContent = "分析中…";
       try {
-        const data = await api("/api/admin/feedback/" + item.id + "/reclassify", { method: "POST" });
+        const data = await api("/api/admin/feedback/" + item.id + "/reclassify", {
+          method: "POST",
+          body: JSON.stringify({ force }),
+        });
         state.dirty = false;
         state.focusInDetail = false;
         if (data.ok) setNotice("已重新分析反馈 #" + pad4(item.id));
@@ -572,6 +660,32 @@
 
     grid.append(left, right);
     detail.append(grid);
+
+    // 处理时间线：按需加载，记录提交、AI 分诊、人工校准、状态流转等事件
+    const timelineTitle = el("h4", "timeline-title", "处理记录");
+    const timelineList = el("ol", "timeline");
+    timelineList.append(el("li", "timeline-empty", "处理记录加载中…"));
+    detail.append(timelineTitle, timelineList);
+    api("/api/admin/feedback/" + item.id + "/events")
+      .then((data) => {
+        const items = Array.isArray(data.items) ? data.items : [];
+        timelineList.replaceChildren();
+        if (items.length === 0) {
+          timelineList.append(el("li", "timeline-empty", "暂无处理记录"));
+          return;
+        }
+        for (const event of items) {
+          const row = el("li", "timeline-item");
+          row.append(el("span", "timeline-time", formatTime(event.created_at)));
+          row.append(el("span", "timeline-actor", event.actor));
+          row.append(el("span", "timeline-detail", event.detail));
+          timelineList.append(row);
+        }
+      })
+      .catch(() => {
+        timelineList.replaceChildren(el("li", "timeline-empty", "处理记录加载失败"));
+      });
+
     return detail;
   }
 
@@ -647,33 +761,123 @@
     }
   });
 
-  els.exportBtn.addEventListener("click", () => {
+  els.exportBtn.addEventListener("click", async () => {
     const params = new URLSearchParams();
     const filters = readFilters();
     for (const [key, value] of Object.entries(filters)) {
       if (value) params.set(key, value);
     }
-    window.location.assign("/api/admin/export.csv?" + params.toString());
+    els.exportBtn.disabled = true;
+    try {
+      const response = await fetch("/api/admin/export.csv?" + params.toString());
+      if (response.status === 401) {
+        showLogin();
+        return;
+      }
+      if (!response.ok) {
+        let message = "导出失败（" + response.status + "）";
+        try {
+          message = (await response.json()).error || message;
+        } catch {
+          // 保留默认提示
+        }
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const matched = disposition.match(/filename="([^"]+)"/);
+      const filename = matched ? matched[1] : "feedback-radar.csv";
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      const rows = response.headers.get("X-Export-Rows") || "0";
+      const total = response.headers.get("X-Export-Total") || rows;
+      const truncated = response.headers.get("X-Export-Truncated") === "true";
+      if (truncated) {
+        setNotice("已导出前 " + rows + " 条（共 " + total + " 条，超出单次导出上限）");
+      } else {
+        setNotice("已导出 " + rows + " 条反馈");
+      }
+    } catch (error) {
+      setNotice(error.message || "导出失败，请稍后再试", true);
+    } finally {
+      els.exportBtn.disabled = false;
+    }
   });
 
-  els.reclassifyAll.addEventListener("click", async () => {
-    els.reclassifyAll.disabled = true;
-    els.reclassifyAll.textContent = "分析中…";
-    try {
-      const data = await api("/api/admin/reclassify", { method: "POST" });
-      if (data.total === 0) {
-        setNotice("没有需要重新分析的反馈");
-      } else if (data.failed > 0) {
-        setNotice("已重新分析 " + data.done + " 条，" + data.failed + " 条仍失败（请检查 API Key）", true);
-      } else {
-        setNotice("已重新分析 " + data.done + " 条反馈");
+  // ---------- 批量重新分类（后台任务 + 轮询进度） ----------
+
+  function setBatchButton(running) {
+    els.reclassifyAll.disabled = running;
+    els.reclassifyAll.textContent = running ? "分析中…" : "重新分类";
+  }
+
+  function pollBatch() {
+    clearTimeout(state.batchPollTimer);
+    state.batchPollTimer = setTimeout(async () => {
+      try {
+        const data = await api("/api/admin/reclassify/status");
+        if (data.running) {
+          setBatchButton(true);
+          els.aiBannerText.textContent =
+            "正在重新分析… 已完成 " + data.done + " / " + data.total + " 条";
+          pollBatch();
+          return;
+        }
+        setBatchButton(false);
+        if (data.total > 0) {
+          const parts = ["已重新分析 " + data.done + " 条"];
+          if (data.failed > 0) parts.push(data.failed + " 条仍失败（请检查 API Key、余额或网络）");
+          if (data.skipped > 0) parts.push("跳过 " + data.skipped + " 条已人工校准的反馈");
+          setNotice(parts.join("，") + "。", data.failed > 0);
+        }
+        await load();
+      } catch (error) {
+        setBatchButton(false);
+        if (error.message !== "登录已失效，请重新登录") {
+          setNotice("查询重新分析进度失败：" + error.message, true);
+        }
       }
-      await load({ silent: true });
+    }, 1200);
+  }
+
+  async function resumeBatch() {
+    try {
+      const data = await api("/api/admin/reclassify/status");
+      if (data.running) {
+        setBatchButton(true);
+        pollBatch();
+      }
+    } catch {
+      // 忽略：页面刚打开时的网络抖动不影响使用
+    }
+  }
+
+  els.reclassifyAll.addEventListener("click", async () => {
+    if (els.reclassifyAll.disabled) return;
+    setBatchButton(true);
+    try {
+      const data = await api("/api/admin/reclassify", { method: "POST", body: "{}" });
+      if (!data.started) {
+        setBatchButton(false);
+        let message = "没有需要重新分析的反馈";
+        if (data.skipped > 0) {
+          message += "（已跳过 " + data.skipped + " 条已人工校准的记录）";
+        }
+        setNotice(message);
+        await load({ silent: true });
+        return;
+      }
+      setNotice("已开始重新分析 " + data.total + " 条反馈，完成后会自动提示…");
+      pollBatch();
     } catch (error) {
+      setBatchButton(false);
       if (error.message !== "登录已失效，请重新登录") setNotice(error.message, true);
-    } finally {
-      els.reclassifyAll.disabled = false;
-      els.reclassifyAll.textContent = "重新分类";
     }
   });
 
