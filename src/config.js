@@ -40,6 +40,8 @@ export function loadConfig(rootDir, overrides = {}) {
     "ADMIN_PASSWORD",
     "SESSION_SECRET",
     "DB_PATH",
+    "TRUST_PROXY",
+    "ALERT_WEBHOOK_URL",
   ]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
@@ -66,6 +68,8 @@ export function loadConfig(rootDir, overrides = {}) {
     sessionSecret,
     generatedSecret,
     secureCookies: overrides.secureCookies ?? env.SECURE_COOKIES === "true",
+    trustProxy: overrides.trustProxy ?? env.TRUST_PROXY === "true",
+    alertWebhookUrl: overrides.alertWebhookUrl ?? env.ALERT_WEBHOOK_URL ?? "",
     dbPath,
     publicDir: overrides.publicDir ?? path.join(rootDir, "public"),
   };

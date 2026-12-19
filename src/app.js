@@ -106,30 +106,77 @@ async function readJsonBody(req) {
   return parsed;
 }
 
-function clientIp(req) {
-  const forwarded = req.headers["cf-connecting-ip"];
-  if (typeof forwarded === "string" && forwarded.trim() !== "") return forwarded.trim();
+function clientIp(req, trustProxy = false) {
+  // 只有明确信任反向代理（Cloudflare / Nginx）时才读取转发头，否则可被伪造绕过限流
+  if (trustProxy) {
+    const cf = req.headers["cf-connecting-ip"];
+    if (typeof cf === "string" && cf.trim() !== "") return cf.trim();
+    const forwarded = req.headers["x-forwarded-for"];
+    if (typeof forwarded === "string" && forwarded.trim() !== "") {
+      const first = forwarded.split(",")[0].trim();
+      if (first) return first;
+    }
+  }
   return req.socket?.remoteAddress || "unknown";
 }
 
 function csvCell(value) {
   if (value === null || value === undefined) return "";
-  const text = String(value);
+  let text = String(value);
+  // 防止 CSV 公式注入：以 = + - @ 或制表符/回车开头的内容在 Excel 里会被当公式执行
+  if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
 }
 
-export function createApp({ db, config, classify = defaultClassify, logger = console }) {
+export function createApp({ db, config, classify = defaultClassify, notify, logger = console }) {
   const publicDir = config.publicDir;
   const inFlight = new Set();
   const activeIds = new Set();
   const loginFailures = new Map();
+  let sweeping = false;
+  let batch = { running: false, total: 0, done: 0, failed: 0, skipped: 0, startedAt: null };
 
   // ---------- 数据访问 ----------
 
   function getFeedback(id) {
     return db.prepare("SELECT * FROM feedback WHERE id = ?").get(id);
   }
+
+  function logEvent(feedbackId, type, detail, actor = "系统") {
+    db.prepare(
+      "INSERT INTO feedback_events (feedback_id, type, detail, actor, created_at) VALUES (?, ?, ?, ?, ?)",
+    ).run(feedbackId, type, String(detail).slice(0, 300), actor, nowIso());
+  }
+
+  function getEvents(feedbackId) {
+    return db
+      .prepare(
+        "SELECT id, type, detail, actor, created_at FROM feedback_events WHERE feedback_id = ? ORDER BY id ASC",
+      )
+      .all(feedbackId);
+  }
+
+  /** 高优先级提醒：默认 POST 到 ALERT_WEBHOOK_URL（兼容企业微信 / 钉钉群机器人文本消息格式） */
+  const sendAlert =
+    notify ||
+    (async (item) => {
+      if (!config.alertWebhookUrl) return false;
+      const text = [
+        "【反馈雷达】收到一条高优先反馈 " + "#" + String(item.id).padStart(4, "0"),
+        "摘要：" + (item.summary || "（无）"),
+        "模块：" + (item.module || "整体"),
+        "内容：" + String(item.content).replace(/\s+/g, " ").slice(0, 120),
+      ].join("\n");
+      const response = await fetch(config.alertWebhookUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ msgtype: "text", text: { content: text } }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) throw new Error("提醒 Webhook 返回 " + response.status);
+      return true;
+    });
 
   function currentUser(req) {
     const cookies = parseCookies(req.headers.cookie);
@@ -165,8 +212,18 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
 
   // ---------- AI 分类任务 ----------
 
-  async function runClassification(id, content) {
+  function track(promise) {
+    const job = promise.catch(() => false).finally(() => inFlight.delete(job));
+    inFlight.add(job);
+    return job;
+  }
+
+  async function runClassification(id, content, { force = false, trigger = "auto" } = {}) {
     if (activeIds.has(id)) return false;
+    const before = getFeedback(id);
+    if (!before) return false;
+    // 人工校准过的反馈默认不覆盖，只有显式 force 才允许重跑
+    if (before.human_edited && !force) return false;
     activeIds.add(id);
     const startedAt = Date.now();
 
@@ -179,6 +236,7 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
         apiKey: config.deepseekApiKey,
         model: config.deepseekModel || DEFAULT_MODEL,
       });
+      if (!getFeedback(id)) return false; // 分析过程中被删除
       db.prepare(
         `UPDATE feedback
             SET category = ?, sentiment = ?, priority = ?, module = ?, summary = ?, quote = ?,
@@ -202,12 +260,49 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
         nowIso(),
         id,
       );
+
+      const label = [
+        CATEGORY_TEXT[result.category],
+        SENTIMENT_TEXT[result.sentiment],
+        PRIORITY_TEXT[result.priority],
+      ]
+        .filter(Boolean)
+        .join(" / ");
+      const prefix =
+        trigger === "manual"
+          ? "重新分析完成"
+          : trigger === "batch"
+            ? "批量重新分析完成"
+            : "AI 自动分诊完成";
+      logEvent(
+        id,
+        "ai",
+        `${prefix}：${label}${result.module ? " · 模块「" + result.module + "」" : ""}`,
+        trigger === "manual" ? "管理员" : "系统",
+      );
+
+      const updated = getFeedback(id);
+      if (updated && updated.priority === "high") {
+        track(
+          Promise.resolve()
+            .then(() => sendAlert(updated))
+            .then((sent) => {
+              if (sent) logEvent(id, "alert", "已发送高优先提醒");
+            })
+            .catch((error) => {
+              logger.error?.(
+                `[反馈雷达] 高优先提醒发送失败：${error instanceof Error ? error.message : error}`,
+              );
+            }),
+        );
+      }
       return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       db.prepare(
         "UPDATE feedback SET ai_status = 'failed', ai_error = ?, ai_latency_ms = ?, updated_at = ? WHERE id = ?",
       ).run(message.slice(0, 300), Date.now() - startedAt, nowIso(), id);
+      if (getFeedback(id)) logEvent(id, "ai_failed", "AI 分析失败：" + message);
       logger.error?.(`[反馈雷达] 反馈 #${id} 的 AI 分析失败：${message}`);
       return false;
     } finally {
@@ -216,10 +311,7 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
   }
 
   function launchClassification(id, content) {
-    const job = runClassification(id, content)
-      .catch(() => false)
-      .finally(() => inFlight.delete(job));
-    inFlight.add(job);
+    track(runClassification(id, content));
   }
 
   async function waitForIdle() {
@@ -228,20 +320,67 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
     }
   }
 
-  /** 定时兜底：把还没分析成功、且重试次数未超限的反馈重新交给 AI */
-  async function sweep() {
+  /** 批量重新分类改为后台任务：请求立刻返回，前端轮询进度，避免长请求超时 */
+  function startBatchReclassify({ force = false } = {}) {
+    if (batch.running) throw new HttpError(409, "已有重新分析任务在进行中，请稍候");
     const rows = db
       .prepare(
-        "SELECT id, content FROM feedback WHERE ai_status IN ('pending', 'failed') AND ai_attempts < ? ORDER BY id ASC LIMIT 5",
+        "SELECT id, content, human_edited FROM feedback WHERE ai_status IN ('pending', 'failed') ORDER BY id ASC LIMIT 50",
       )
-      .all(ATTEMPT_LIMIT);
-    let handled = 0;
-    for (const row of rows) {
-      if (activeIds.has(row.id)) continue;
-      await runClassification(row.id, row.content);
-      handled += 1;
+      .all()
+      .filter((row) => !activeIds.has(row.id));
+    const candidates = rows.filter((row) => force || !row.human_edited);
+    const skipped = rows.length - candidates.length;
+    if (candidates.length === 0) return { started: false, total: 0, skipped };
+
+    batch = {
+      running: true,
+      total: candidates.length,
+      done: 0,
+      failed: 0,
+      skipped,
+      startedAt: nowIso(),
+    };
+    track(
+      (async () => {
+        try {
+          for (const row of candidates) {
+            db.prepare("UPDATE feedback SET ai_attempts = 0 WHERE id = ?").run(row.id);
+            const ok = await runClassification(row.id, row.content, {
+              force,
+              trigger: "batch",
+            });
+            if (ok) batch.done += 1;
+            else batch.failed += 1;
+          }
+        } finally {
+          batch.running = false;
+        }
+      })(),
+    );
+    return { started: true, total: candidates.length, skipped };
+  }
+
+  /** 定时兜底：把还没分析成功、且重试次数未超限、未被人工校准的反馈重新交给 AI */
+  async function sweep() {
+    if (sweeping || batch.running) return 0;
+    sweeping = true;
+    try {
+      const rows = db
+        .prepare(
+          "SELECT id, content FROM feedback WHERE ai_status IN ('pending', 'failed') AND ai_attempts < ? AND human_edited = 0 ORDER BY id ASC LIMIT 5",
+        )
+        .all(ATTEMPT_LIMIT);
+      let handled = 0;
+      for (const row of rows) {
+        if (activeIds.has(row.id)) continue;
+        await runClassification(row.id, row.content);
+        handled += 1;
+      }
+      return handled;
+    } finally {
+      sweeping = false;
     }
-    return handled;
   }
 
   // ---------- 列表查询 ----------
@@ -283,7 +422,7 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       params.push(status);
     }
     if (ai === "problem") {
-      where.push("ai_status IN ('pending', 'failed')");
+      where.push("ai_status IN ('pending', 'failed') AND human_edited = 0");
     }
     if (range && range !== "all") {
       const span = { "24h": 86400000, "7d": 7 * 86400000, "30d": 30 * 86400000 }[range];
@@ -335,11 +474,16 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       if (row.priority in priority) priority[row.priority] = Number(row.n);
     }
 
+    // 已人工校准的反馈即使 AI 失败也不再计入“待处理”，避免后台一直提示失败
     const ai = zero(["done", "pending", "failed"]);
     for (const row of db
-      .prepare("SELECT ai_status, COUNT(*) AS n FROM feedback GROUP BY ai_status")
+      .prepare(
+        `SELECT CASE WHEN ai_status = 'failed' AND human_edited = 1 THEN 'done' ELSE ai_status END AS state,
+                COUNT(*) AS n
+           FROM feedback GROUP BY state`,
+      )
       .all()) {
-      if (row.ai_status in ai) ai[row.ai_status] = Number(row.n);
+      if (row.state in ai) ai[row.state] = Number(row.n);
     }
 
     const total = Object.values(status).reduce((sum, n) => sum + n, 0);
@@ -390,7 +534,7 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       if (trimmed !== "") source = trimmed.slice(0, 40);
     }
 
-    const ipHash = hashIp(clientIp(req), config.sessionSecret);
+    const ipHash = hashIp(clientIp(req, config.trustProxy), config.sessionSecret);
     const hourAgo = new Date(Date.now() - 3600000).toISOString();
     const recent = Number(
       db
@@ -409,6 +553,7 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       )
       .run(content, contact, source, ipHash, timestamp, timestamp);
     const id = Number(info.lastInsertRowid);
+    logEvent(id, "created", "用户提交反馈（来源：" + source + "）", "访客");
 
     launchClassification(id, content);
 
@@ -440,8 +585,25 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       )
       .all(...params, pageSize, (safePage - 1) * pageSize);
 
+    // 相似反馈聚合：模块 + 摘要完全相同的记录视为同一议题，附带同议题条数
+    const groups = new Map();
+    for (const row of db
+      .prepare(
+        "SELECT module, summary, COUNT(*) AS n FROM feedback WHERE summary IS NOT NULL AND summary <> '' GROUP BY module, summary HAVING COUNT(*) > 1",
+      )
+      .all()) {
+      groups.set(`${row.module ?? ""}|${row.summary}`, Number(row.n));
+    }
+    const enriched = items.map((item) => ({
+      ...item,
+      similar_count:
+        item.summary && groups.has(`${item.module ?? ""}|${item.summary}`)
+          ? groups.get(`${item.module ?? ""}|${item.summary}`)
+          : 1,
+    }));
+
     return sendJson(res, 200, {
-      items,
+      items: enriched,
       page: safePage,
       pageSize,
       total,
@@ -458,22 +620,30 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
     const body = await readJsonBody(req);
     const sets = [];
     const values = [];
+    const changes = [];
     let humanEdited = false;
 
     const enumFields = {
-      category: TAXONOMY.category,
-      sentiment: TAXONOMY.sentiment,
-      priority: TAXONOMY.priority,
-      status: STATUSES,
+      category: { allowed: TAXONOMY.category, label: "类型", text: CATEGORY_TEXT, nullable: true },
+      sentiment: { allowed: TAXONOMY.sentiment, label: "情绪", text: SENTIMENT_TEXT, nullable: true },
+      priority: { allowed: TAXONOMY.priority, label: "优先级", text: PRIORITY_TEXT, nullable: true },
+      status: { allowed: STATUSES, label: "状态", text: STATUS_TEXT, nullable: false },
     };
-    for (const [field, allowed] of Object.entries(enumFields)) {
+    for (const [field, meta] of Object.entries(enumFields)) {
       if (body[field] === undefined) continue;
-      if (!allowed.includes(body[field])) {
+      const value = body[field];
+      if (value === null) {
+        if (!meta.nullable) throw new HttpError(400, "处理状态不能为空");
+      } else if (!meta.allowed.includes(value)) {
         throw new HttpError(400, `字段 ${field} 的取值不合法`);
       }
+      if ((existing[field] ?? null) === value) continue;
       sets.push(`${field} = ?`);
-      values.push(body[field]);
+      values.push(value);
       if (field !== "status") humanEdited = true;
+      const before = meta.text[existing[field]] || existing[field] || "未设置";
+      const after = value === null ? "未设置" : meta.text[value] || value;
+      changes.push(`${meta.label}：${before} → ${after}`);
     }
 
     if (body.summary !== undefined) {
@@ -483,9 +653,38 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       if (body.summary.trim().length > 60) {
         throw new HttpError(400, "摘要不能超过 60 个字");
       }
-      sets.push("summary = ?");
-      values.push(body.summary.trim());
-      humanEdited = true;
+      const summary = body.summary.trim();
+      if (summary !== (existing.summary ?? "")) {
+        sets.push("summary = ?");
+        values.push(summary);
+        humanEdited = true;
+        changes.push("摘要已修改");
+      }
+    }
+
+    if (body.assignee !== undefined) {
+      if (body.assignee !== null && typeof body.assignee !== "string") {
+        throw new HttpError(400, "负责人格式不正确");
+      }
+      const assignee = typeof body.assignee === "string" ? body.assignee.trim() : "";
+      if (assignee.length > 30) throw new HttpError(400, "负责人不能超过 30 个字");
+      const next = assignee === "" ? null : assignee;
+      if (next !== (existing.assignee ?? null)) {
+        sets.push("assignee = ?");
+        values.push(next);
+        changes.push(next ? `负责人：${existing.assignee || "未分配"} → ${next}` : "已取消负责人");
+      }
+    }
+
+    if (body.contact !== undefined) {
+      // 只允许清除联系方式（用于隐私删除请求），不允许在这里改写
+      if (body.contact !== null && body.contact !== "") {
+        throw new HttpError(400, "联系方式仅支持清除");
+      }
+      if (existing.contact) {
+        sets.push("contact = NULL");
+        changes.push("已清除联系方式");
+      }
     }
 
     if (body.note !== undefined) {
@@ -494,17 +693,24 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       }
       const note = typeof body.note === "string" ? body.note.trim() : "";
       if (note.length > 1000) throw new HttpError(400, "备注不能超过 1000 个字");
-      sets.push("note = ?");
-      values.push(note === "" ? null : note);
+      const next = note === "" ? null : note;
+      if (next !== (existing.note ?? null)) {
+        sets.push("note = ?");
+        values.push(next);
+        changes.push(next ? "备注已更新" : "已清空备注");
+      }
     }
 
-    if (sets.length === 0) throw new HttpError(400, "没有需要更新的内容");
+    if (sets.length === 0) {
+      return sendJson(res, 200, { ok: true, item: existing, unchanged: true });
+    }
 
     if (humanEdited) sets.push("human_edited = 1");
     sets.push("updated_at = ?");
     values.push(nowIso());
 
     db.prepare(`UPDATE feedback SET ${sets.join(", ")} WHERE id = ?`).run(...values, id);
+    logEvent(id, humanEdited ? "calibrated" : "updated", changes.join("；"), "管理员");
     return sendJson(res, 200, { ok: true, item: getFeedback(id) });
   }
 
@@ -513,30 +719,45 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
     const item = getFeedback(id);
     if (!item) throw new HttpError(404, "这条反馈不存在");
     if (activeIds.has(id)) throw new HttpError(409, "这条反馈正在分析中，请稍候");
-
+    const body = await readJsonBody(req);
+    const force = body.force === true;
+    if (item.human_edited && !force) {
+      throw new HttpError(
+        409,
+        "该反馈已人工校准，重新分析会覆盖人工修改的标签；如确需覆盖，请确认后强制重跑",
+      );
+    }
     db.prepare("UPDATE feedback SET ai_attempts = 0 WHERE id = ?").run(id);
-    const ok = await runClassification(id, item.content);
+    const ok = await runClassification(id, item.content, { force, trigger: "manual" });
     return sendJson(res, 200, { ok, item: getFeedback(id) });
   }
 
   async function handleReclassifyBatch(req, res) {
     requireAdmin(req);
-    const rows = db
-      .prepare(
-        "SELECT id, content FROM feedback WHERE ai_status IN ('pending', 'failed') ORDER BY id ASC LIMIT 10",
-      )
-      .all();
+    const body = await readJsonBody(req);
+    const result = startBatchReclassify({ force: body.force === true });
+    return sendJson(res, 200, { ok: true, ...result });
+  }
 
-    let done = 0;
-    let failed = 0;
-    for (const row of rows) {
-      if (activeIds.has(row.id)) continue;
-      db.prepare("UPDATE feedback SET ai_attempts = 0 WHERE id = ?").run(row.id);
-      const ok = await runClassification(row.id, row.content);
-      if (ok) done += 1;
-      else failed += 1;
-    }
-    return sendJson(res, 200, { total: rows.length, done, failed });
+  async function handleReclassifyStatus(req, res) {
+    requireAdmin(req);
+    return sendJson(res, 200, { ok: true, ...batch });
+  }
+
+  async function handleAdminDelete(req, res, id) {
+    requireAdmin(req);
+    const item = getFeedback(id);
+    if (!item) throw new HttpError(404, "这条反馈不存在");
+    db.prepare("DELETE FROM feedback_events WHERE feedback_id = ?").run(id);
+    db.prepare("DELETE FROM feedback WHERE id = ?").run(id);
+    return sendJson(res, 200, { ok: true, id });
+  }
+
+  async function handleEvents(req, res, id) {
+    requireAdmin(req);
+    const item = getFeedback(id);
+    if (!item) throw new HttpError(404, "这条反馈不存在");
+    return sendJson(res, 200, { ok: true, items: getEvents(id) });
   }
 
   async function handleExport(req, res, url) {
@@ -547,6 +768,9 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
         `SELECT * FROM feedback ${clause} ORDER BY created_at DESC, id DESC LIMIT ?`,
       )
       .all(...params, EXPORT_LIMIT);
+    const total = Number(
+      db.prepare(`SELECT COUNT(*) AS n FROM feedback ${clause}`).get(...params).n,
+    );
 
     const header = [
       "编号",
@@ -564,6 +788,9 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       "AI状态",
       "人工校准",
       "备注",
+      "原句引用",
+      "负责人",
+      "AI失败原因",
     ];
     const lines = [header.map(csvCell).join(",")];
     for (const row of rows) {
@@ -584,6 +811,9 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
           AI_STATUS_TEXT[row.ai_status] || row.ai_status,
           row.human_edited ? "是" : "否",
           row.note,
+          row.quote,
+          row.assignee,
+          row.ai_error,
         ]
           .map(csvCell)
           .join(","),
@@ -597,6 +827,9 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": `attachment; filename="${filename}"`,
       "Cache-Control": "no-store",
+      "X-Export-Rows": String(rows.length),
+      "X-Export-Total": String(total),
+      "X-Export-Truncated": String(total > rows.length),
     });
     res.end(csv);
   }
@@ -664,7 +897,7 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
 
     if (pathname === "/api/admin/login") {
       if (method !== "POST") throw new HttpError(405, "不支持的请求方法");
-      const ip = clientIp(req);
+      const ip = clientIp(req, config.trustProxy);
       if (loginBlocked(ip)) {
         throw new HttpError(429, "登录尝试过于频繁，请十分钟后再试");
       }
@@ -706,6 +939,10 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
       return handleReclassifyBatch(req, res);
     }
 
+    if (pathname === "/api/admin/reclassify/status" && method === "GET") {
+      return handleReclassifyStatus(req, res);
+    }
+
     if (pathname === "/api/admin/export.csv") {
       if (method !== "GET") throw new HttpError(405, "不支持的请求方法");
       return handleExport(req, res, url);
@@ -715,7 +952,14 @@ export function createApp({ db, config, classify = defaultClassify, logger = con
     if (single) {
       const id = Number(single[1]);
       if (method === "PATCH") return handleAdminUpdate(req, res, id);
+      if (method === "DELETE") return handleAdminDelete(req, res, id);
       throw new HttpError(405, "不支持的请求方法");
+    }
+
+    const events = pathname.match(/^\/api\/admin\/feedback\/(\d+)\/events$/);
+    if (events) {
+      if (method !== "GET") throw new HttpError(405, "不支持的请求方法");
+      return handleEvents(req, res, Number(events[1]));
     }
 
     const singleReclassify = pathname.match(/^\/api\/admin\/feedback\/(\d+)\/reclassify$/);

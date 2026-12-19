@@ -26,6 +26,8 @@ const server = http.createServer(app.handler);
 server.listen(config.port, config.host, () => {
   console.log(`反馈雷达已启动 → http://${config.host}:${config.port}`);
   console.log(`管理后台     → http://${config.host}:${config.port}/admin`);
+  // 启动时先补跑一次上次进程退出前没完成的 AI 分析
+  app.sweep().catch((error) => console.error("[反馈雷达] 启动补跑出错：", error));
 });
 
 // 每分钟兜底重试一次未完成的 AI 分析（最多 3 次）

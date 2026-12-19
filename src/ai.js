@@ -3,7 +3,7 @@
  * 整理成结构化标签（类型 / 情感 / 优先级 / 主题模块 / 摘要 / 原句 / 置信度）。
  */
 
-export const PROMPT_VERSION = "radar-v1";
+export const PROMPT_VERSION = "radar-v2";
 export const DEFAULT_MODEL = "deepseek-chat";
 
 const DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions";
@@ -25,12 +25,12 @@ export const SYSTEM_PROMPT = `你是一名资深产品运营分析师，擅长�
   - "ux"：功能能用但不好用，例如太慢、步骤多、看不懂、频繁卡顿
   - "question"：询问操作方法、规则、价格等，没有明显不满
   - "praise"：表达认可、感谢或推荐
-  - "other"：以上都不贴切
+  - "other"：以上都不贴切，包括与产品功能无关的建议或咨询（如线下活动、招聘、商务合作、公司事务）
 - sentiment："positive" | "neutral" | "negative"，指用户情绪，不是问题严重程度
 - priority："high" | "medium" | "low"
-  - "high"：核心流程被阻断、数据丢失或出错、安全或支付问题、严重故障
-  - "medium"：明显影响体验，但还有替代办法
-  - "low"：建议、疑问、好评或无关紧要的细节
+  - "high"：核心流程（如登录注册、支付下单、报表导出、数据保存等主要任务）被完全阻断，或发生重要数据丢失、安全或支付问题、频繁崩溃
+  - "medium"：明显影响体验或局部功能异常，但用户还能通过其他方式完成，例如页面加载慢、表单繁琐、局部显示异常、头像或昵称等非核心数据未保存
+  - "low"：功能建议、咨询、好评或无关紧要的细节
 - module：涉及的产品模块或主题，2 到 6 个汉字，例如"数据导出""登录注册""搜索结果""界面配色"；判断不出来时填"整体"
 - summary：用一句简体中文概括这条反馈的要点，不超过 30 个字，不要照抄原文
 - quote：反馈中最能说明问题的一句原文，不超过 40 个字，没有合适的就填空字符串
@@ -69,10 +69,10 @@ export function normalizeResult(raw) {
 
   const moduleName =
     typeof raw.module === "string" && raw.module.trim() !== ""
-      ? raw.module.trim().slice(0, 12)
+      ? raw.module.trim().slice(0, 6)
       : "整体";
   const quote =
-    typeof raw.quote === "string" ? raw.quote.trim().slice(0, 80) : "";
+    typeof raw.quote === "string" ? raw.quote.trim().slice(0, 40) : "";
   const confidenceNumber = Number(raw.confidence);
   const confidence = Number.isFinite(confidenceNumber)
     ? Math.min(1, Math.max(0, confidenceNumber))
@@ -83,7 +83,7 @@ export function normalizeResult(raw) {
     sentiment: raw.sentiment,
     priority: raw.priority,
     module: moduleName,
-    summary: raw.summary.trim().slice(0, 60),
+    summary: raw.summary.trim().slice(0, 30),
     quote,
     confidence,
   };
@@ -102,6 +102,23 @@ function parseModelJson(text) {
 
 const RETRYABLE_STATUS = new Set([408, 409, 429, 500, 502, 503, 504]);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 把 HTTP 状态码翻译成一眼能看懂的失败原因 */
+export function describeHttpError(status, detail = "") {
+  let reason;
+  if (status === 400) reason = "DeepSeek 请求参数有误";
+  else if (status === 401) reason = "DeepSeek API Key 无效或已失效，请检查 .env 中的 DEEPSEEK_API_KEY";
+  else if (status === 402) reason = "DeepSeek 账户余额不足，请充值后再试";
+  else if (status === 403) reason = "DeepSeek 拒绝访问，请检查账号权限";
+  else if (status === 429) reason = "DeepSeek 接口限流，请稍后再试";
+  else if (status >= 500) reason = "DeepSeek 服务暂时不可用";
+  else reason = "DeepSeek 接口返回异常";
+  const snippet = String(detail || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120);
+  return `${reason}（HTTP ${status}${snippet ? "：" + snippet : ""}）`;
+}
 
 async function callModel(userPrompt, { apiKey, model, fetchImpl, timeoutMs }) {
   const response = await fetchImpl(DEEPSEEK_ENDPOINT, {
@@ -124,8 +141,10 @@ async function callModel(userPrompt, { apiKey, model, fetchImpl, timeoutMs }) {
   });
 
   if (!response.ok) {
-    const error = new Error(`DeepSeek 接口返回 ${response.status}`);
+    const detail = await response.text().catch(() => "");
+    const error = new Error(describeHttpError(response.status, detail));
     error.status = response.status;
+    error.detail = detail.slice(0, 300);
     error.retryable = RETRYABLE_STATUS.has(response.status);
     throw error;
   }

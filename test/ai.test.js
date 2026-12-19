@@ -17,12 +17,13 @@ function validRaw(overrides = {}) {
 
 test("normalizeResult：接受合法结果并做长度与范围约束", () => {
   const result = normalizeResult(
-    validRaw({ confidence: 3, summary: "  " + "很".repeat(80) + "  ", module: " 很长的模块名称超过十二个字的限制 " }),
+    validRaw({ confidence: 3, summary: "  " + "很".repeat(80) + "  ", module: " 很长的模块名称超过六个字的限制 ", quote: "引".repeat(80) }),
   );
   assert.equal(result.category, "bug");
   assert.equal(result.confidence, 1);
-  assert.equal(result.summary.length, 60);
-  assert.equal(result.module.length, 12);
+  assert.equal(result.summary.length, 30);
+  assert.equal(result.module.length, 6);
+  assert.equal(result.quote.length, 40);
 });
 
 test("normalizeResult：非法标签或空摘要直接拒绝", () => {
@@ -96,7 +97,7 @@ test("classify：遇到 5xx 会重试，成功即返回", async () => {
   assert.equal(result.summary, "导出按钮点击无反应");
 });
 
-test("classify：401 不重试，直接抛出明确错误", async () => {
+test("classify：401 不重试，直接抛出可操作的错误说明", async () => {
   let calls = 0;
   const fetchImpl = async () => {
     calls += 1;
@@ -104,7 +105,20 @@ test("classify：401 不重试，直接抛出明确错误", async () => {
   };
   await assert.rejects(
     classify("不好用", { apiKey: "sk-bad", fetchImpl, retryDelayMs: 1 }),
-    /DeepSeek 接口返回 401/,
+    /DeepSeek API Key 无效或已失效.*HTTP 401/,
+  );
+  assert.equal(calls, 1);
+});
+
+test("classify：402 余额不足给出中文提示且不重试", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return new Response(JSON.stringify({ error: { message: "Insufficient Balance" } }), { status: 402 });
+  };
+  await assert.rejects(
+    classify("导出失败", { apiKey: "sk-poor", fetchImpl, retryDelayMs: 1 }),
+    /账户余额不足.*402/,
   );
   assert.equal(calls, 1);
 });

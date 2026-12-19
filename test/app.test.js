@@ -38,11 +38,20 @@ async function createServer(options = {}) {
     deepseekApiKey: "sk-test",
     deepseekModel: "deepseek-chat",
     secureCookies: false,
+    trustProxy: true,
+    alertWebhookUrl: "",
+    ...(options.config || {}),
   };
 
   let classifyImpl = options.classify || (async (content) => goodResult(content));
   const classify = (content, opts) => classifyImpl(content, opts);
-  const app = createApp({ db, config, classify, logger: { error() {} } });
+  const app = createApp({
+    db,
+    config,
+    classify,
+    notify: options.notify,
+    logger: { error() {} },
+  });
   const server = http.createServer(app.handler);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -151,7 +160,7 @@ test("提交反馈：校验、入库并异步完成 AI 分析", async () => {
     assert.equal(after.module, "数据导出");
     assert.equal(after.confidence, 0.86);
     assert.equal(after.ai_tokens_in, 100);
-    assert.equal(after.ai_prompt_version, "radar-v1");
+    assert.match(after.ai_prompt_version, /^radar-v\d+$/);
     assert.equal(after.human_edited, 0);
 
     const summary = await (await fetch(base + "/api/public/summary")).json();
@@ -206,12 +215,24 @@ test("AI 失败：记录失败原因；后台可批量重新分类与单条重�
     assert.equal(list.counts.ai.failed, 1);
     assert.equal(list.items[0].ai_status, "failed");
 
-    // 修复 Key 后批量重跑
+    // 修复 Key 后批量重跑：请求立刻返回，后台任务完成后可查询进度
     setClassify(async (content) => goodResult(content));
-    const batch = await (
-      await fetch(base + "/api/admin/reclassify", { method: "POST", headers: { Cookie: cookie } })
+    const batchRes = await fetch(base + "/api/admin/reclassify", {
+      method: "POST",
+      headers: { Cookie: cookie },
+    });
+    assert.equal(batchRes.status, 200);
+    const batch = await batchRes.json();
+    assert.equal(batch.started, true);
+    assert.equal(batch.total, 1);
+    assert.equal(batch.skipped, 0);
+    await app.waitForIdle();
+    const progress = await (
+      await fetch(base + "/api/admin/reclassify/status", { headers: { Cookie: cookie } })
     ).json();
-    assert.deepEqual(batch, { total: 1, done: 1, failed: 0 });
+    assert.equal(progress.running, false);
+    assert.equal(progress.done, 1);
+    assert.equal(progress.failed, 0);
     row = db.prepare("SELECT * FROM feedback WHERE id = ?").get(first.id);
     assert.equal(row.ai_status, "done");
     assert.equal(row.ai_error, null);
@@ -412,4 +433,232 @@ test("不存在的接口返回 404 JSON，错误方法返回 405", async () => {
     const wrongMethod = await fetch(base + "/api/feedback");
     assert.equal(wrongMethod.status, 405);
   });
+});
+
+// ---------- 安全加固 ----------
+
+test("限流：未开启 trustProxy 时忽略可伪造的转发头", async () => {
+  await withServer({ config: { trustProxy: false } }, async ({ base }) => {
+    for (let i = 0; i < 5; i++) {
+      const res = await submit(base, "伪造头第 " + i + " 条反馈", { ip: "10.9.9." + i });
+      assert.equal(res.status, 201);
+    }
+    const blocked = await submit(base, "伪造头第 6 条反馈", { ip: "10.9.9.99" });
+    assert.equal(blocked.status, 429);
+  });
+});
+
+test("CSV 导出：公式字符开头的内容被转义，并带导出行数响应头", async () => {
+  await withServer({}, async ({ base, app }) => {
+    await submit(base, "=SUM(A1:A9)", { ip: "10.6.0.1" });
+    await app.waitForIdle();
+    const cookie = await login(base);
+    const res = await fetch(base + "/api/admin/export.csv", { headers: { Cookie: cookie } });
+    assert.equal(res.headers.get("x-export-rows"), "1");
+    assert.equal(res.headers.get("x-export-total"), "1");
+    assert.equal(res.headers.get("x-export-truncated"), "false");
+    const text = await res.text();
+    assert.ok(text.includes("'=SUM(A1:A9)"));
+    assert.ok(text.includes("原句引用,负责人,AI失败原因"));
+  });
+});
+
+// ---------- 运营闭环 ----------
+
+test("后台修改：无变化的保存不标记人工校准；可清空标签、分配负责人、清除联系方式并写入时间线", async () => {
+  await withServer({}, async ({ base, app }) => {
+    const created = await (
+      await submit(base, "导出按钮点了没反应", { contact: "user@example.com", ip: "10.7.0.1" })
+    ).json();
+    await app.waitForIdle();
+    const cookie = await login(base);
+    const headers = { Cookie: cookie, "Content-Type": "application/json" };
+    const patch = (body) =>
+      fetch(base + "/api/admin/feedback/" + created.id, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(body),
+      });
+
+    // 原样保存（模拟打开卡片直接点保存）不应产生“已人工校准”
+    const same = await (
+      await patch({ summary: goodResult("导出按钮点了没反应").summary, note: "" })
+    ).json();
+    assert.equal(same.unchanged, true);
+    assert.equal(same.item.human_edited, 0);
+    let events = (
+      await (await fetch(base + "/api/admin/feedback/" + created.id + "/events", { headers })).json()
+    ).items;
+    assert.deepEqual(events.map((e) => e.type), ["created", "ai"]);
+
+    // 清空类型、分配负责人、清除联系方式
+    const updated = await patch({ category: null, assignee: "小王", contact: null });
+    assert.equal(updated.status, 200);
+    const item = (await updated.json()).item;
+    assert.equal(item.category, null);
+    assert.equal(item.assignee, "小王");
+    assert.equal(item.contact, null);
+    assert.equal(item.human_edited, 1);
+
+    events = (
+      await (await fetch(base + "/api/admin/feedback/" + created.id + "/events", { headers })).json()
+    ).items;
+    const last = events.at(-1);
+    assert.equal(last.type, "calibrated");
+    assert.equal(last.actor, "管理员");
+    assert.match(last.detail, /类型：功能故障 → 未设置/);
+    assert.match(last.detail, /负责人：未分配 → 小王/);
+    assert.match(last.detail, /已清除联系方式/);
+
+    // 非法字段仍被拒绝
+    assert.equal((await patch({ contact: "hacker@example.com" })).status, 400);
+    assert.equal((await patch({ assignee: "名".repeat(31) })).status, 400);
+    assert.equal((await patch({ status: null })).status, 400);
+  });
+});
+
+test("人工校准保护：重新分析默认拒绝覆盖，确认 force 后才允许", async () => {
+  await withServer({}, async ({ base, app }) => {
+    const created = await (await submit(base, "太卡了", { ip: "10.8.0.1" })).json();
+    await app.waitForIdle();
+    const cookie = await login(base);
+    const headers = { Cookie: cookie, "Content-Type": "application/json" };
+
+    await fetch(base + "/api/admin/feedback/" + created.id, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ summary: "人工改过的摘要", priority: "high" }),
+    });
+
+    const blocked = await fetch(base + "/api/admin/feedback/" + created.id + "/reclassify", {
+      method: "POST",
+      headers,
+    });
+    assert.equal(blocked.status, 409);
+    assert.match((await blocked.json()).error, /已人工校准/);
+
+    const forced = await fetch(base + "/api/admin/feedback/" + created.id + "/reclassify", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(forced.status, 200);
+    const payload = await forced.json();
+    assert.equal(payload.ok, true);
+    assert.equal(payload.item.human_edited, 0);
+    assert.equal(payload.item.summary, goodResult("太卡了").summary);
+
+    const events = (
+      await (await fetch(base + "/api/admin/feedback/" + created.id + "/events", { headers })).json()
+    ).items;
+    assert.match(events.at(-1).detail, /重新分析完成/);
+  });
+});
+
+test("批量重新分析：跳过已人工校准的记录并返回跳过数量", async () => {
+  await withServer({}, async ({ base, db, app, setClassify }) => {
+    setClassify(async () => {
+      throw new Error("DeepSeek 账户余额不足，请充值后再试（HTTP 402）");
+    });
+    const created = await (await submit(base, "不好用", { ip: "10.8.1.1" })).json();
+    await app.waitForIdle();
+    const cookie = await login(base);
+    const headers = { Cookie: cookie, "Content-Type": "application/json" };
+
+    await fetch(base + "/api/admin/feedback/" + created.id, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ summary: "人工写的摘要" }),
+    });
+
+    // 已人工校准的失败记录不再计入 AI 失败统计
+    const list = await (await fetch(base + "/api/admin/feedback", { headers })).json();
+    assert.equal(list.counts.ai.failed, 0);
+
+    setClassify(async (content) => goodResult(content));
+    const batch = await (
+      await fetch(base + "/api/admin/reclassify", { method: "POST", headers })
+    ).json();
+    assert.equal(batch.started, false);
+    assert.equal(batch.total, 0);
+    assert.equal(batch.skipped, 1);
+    await app.waitForIdle();
+    const row = db.prepare("SELECT * FROM feedback WHERE id = ?").get(created.id);
+    assert.equal(row.summary, "人工写的摘要");
+    assert.equal(row.ai_status, "failed");
+  });
+});
+
+test("删除反馈：连同处理记录一起删除，之后再访问返回 404", async () => {
+  await withServer({}, async ({ base, db, app }) => {
+    const created = await (await submit(base, "测试删除", { ip: "10.8.2.1" })).json();
+    await app.waitForIdle();
+    const cookie = await login(base);
+    const headers = { Cookie: cookie };
+
+    const del = await fetch(base + "/api/admin/feedback/" + created.id, {
+      method: "DELETE",
+      headers,
+    });
+    assert.equal(del.status, 200);
+    assert.equal((await del.json()).ok, true);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM feedback").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM feedback_events").get().n, 0);
+    assert.equal(
+      (await fetch(base + "/api/admin/feedback/" + created.id + "/events", { headers })).status,
+      404,
+    );
+    assert.equal(
+      (await fetch(base + "/api/admin/feedback/" + created.id, { method: "DELETE", headers })).status,
+      404,
+    );
+  });
+});
+
+test("相似反馈聚合：同模块同摘要的记录附带 similar_count", async () => {
+  await withServer({}, async ({ base, app }) => {
+    await submit(base, "太卡了太卡了", { ip: "10.8.3.1" });
+    await submit(base, "太卡了太卡了", { ip: "10.8.3.2" });
+    await submit(base, "希望增加夜间模式", { ip: "10.8.3.3" });
+    await app.waitForIdle();
+    const cookie = await login(base);
+    const list = await (
+      await fetch(base + "/api/admin/feedback", { headers: { Cookie: cookie } })
+    ).json();
+    const dups = list.items.filter((item) => item.similar_count === 2);
+    assert.equal(dups.length, 2);
+    assert.equal(list.items.filter((item) => item.similar_count === 1).length, 1);
+  });
+});
+
+test("高优先提醒：AI 判为高优先时触发通知并写入时间线，普通优先级不通知", async () => {
+  const notified = [];
+  await withServer(
+    {
+      notify: async (item) => {
+        notified.push(item);
+        return true;
+      },
+      classify: async (content) => {
+        const result = goodResult(content);
+        return content.includes("崩溃") ? { ...result, priority: "high" } : result;
+      },
+    },
+    async ({ base, app }) => {
+      await submit(base, "一点导出就崩溃", { ip: "10.8.4.1" });
+      await app.waitForIdle();
+      assert.equal(notified.length, 1);
+      assert.equal(notified[0].priority, "high");
+      const events = (
+        await (await fetch(base + "/api/admin/feedback/" + notified[0].id + "/events", {
+          headers: { Cookie: await login(base) },
+        })).json()
+      ).items;
+      assert.ok(events.some((event) => event.type === "alert"));
+
+      await submit(base, "导出的按钮换个颜色", { ip: "10.8.4.2" });
+      await app.waitForIdle();
+      assert.equal(notified.length, 1);
+    },
+  );
 });
