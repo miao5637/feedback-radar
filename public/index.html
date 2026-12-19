@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/assets/radar.css">
   <script src="/assets/submit.js" defer></script>
 </head>
-<body>
+<body class="page-home">
   <header class="site-head">
     <a class="brand" href="/">
       <svg viewBox="0 0 64 64" aria-hidden="true">
@@ -22,58 +22,48 @@
         <path d="M32 43 43 22" stroke="#d4553e" stroke-width="3.5" stroke-linecap="round"/>
         <circle cx="43" cy="22" r="3.2" fill="#d4553e"/>
       </svg>
-      <span>反馈雷达<small>Feedback Radar</small></span>
+      <span>反馈雷达</span>
     </a>
-    <a class="head-link" href="/admin">管理后台 →</a>
+    <a class="head-link" href="/admin">管理后台</a>
   </header>
 
   <main class="submit-wrap">
     <section class="hero">
       <div class="hero-copy">
-        <p class="eyebrow">听见每一条声音</p>
         <h1 class="display">把零散的反馈<br>变成清晰的<em>信号</em></h1>
-        <p class="lede">遇到故障、想要新功能，或者只是想说句好用——写下来就好。AI 会自动判断它的类型、情绪和优先级，让产品团队第一时间看到真正重要的事。</p>
+        <p class="lede">写下问题或建议，AI 自动判断类型、情绪与优先级。</p>
         <ul class="stat-row">
-          <li><strong id="stat-total">—</strong><span>已收集反馈</span></li>
-          <li><strong id="stat-handled">—</strong><span>已处理完成</span></li>
+          <li><strong id="stat-total">—</strong><span>已收集</span></li>
+          <li><strong id="stat-handled">—</strong><span>已处理</span></li>
         </ul>
       </div>
 
       <section class="panel" aria-label="反馈表单">
         <form id="feedback-form" novalidate>
-          <h2>告诉我们你的想法</h2>
+          <h2>写一条反馈</h2>
 
           <div class="field">
-            <label for="content">反馈内容</label>
-            <textarea id="content" name="content" maxlength="2000" placeholder="例如：导出报表时点了没反应，希望能支持按日期筛选……"></textarea>
+            <textarea id="content" name="content" maxlength="2000" aria-label="反馈内容" placeholder="遇到了什么问题，或者希望我们改进什么？"></textarea>
             <div class="field-foot">
               <span id="counter">0 / 2000</span>
-              <span>请勿填写密码等敏感信息</span>
             </div>
           </div>
 
           <div class="two-col">
-            <div class="field">
-              <label for="contact">联系方式 <em>选填</em></label>
-              <input id="contact" name="contact" type="text" autocomplete="off" placeholder="邮箱或手机号">
-            </div>
-            <div class="field">
-              <label for="source">从哪里来 <em>选填</em></label>
-              <select id="source" name="source">
-                <option value="网页表单">网页表单</option>
-                <option value="产品内反馈">产品内反馈</option>
-                <option value="社群">社群</option>
-                <option value="邮件回访">邮件回访</option>
-                <option value="其他">其他</option>
-              </select>
-            </div>
+            <input id="contact" name="contact" type="text" autocomplete="off" placeholder="联系方式（选填）" aria-label="联系方式（选填）">
+            <select id="source" name="source" aria-label="反馈来源">
+              <option value="网页表单">来源 · 网页表单</option>
+              <option value="产品内反馈">来源 · 产品内反馈</option>
+              <option value="社群">来源 · 社群</option>
+              <option value="邮件回访">来源 · 邮件回访</option>
+              <option value="其他">来源 · 其他</option>
+            </select>
           </div>
 
           <input class="trap" id="website" name="website" type="text" tabindex="-1" autocomplete="off" aria-hidden="true">
 
           <button class="btn btn-ink btn-block" id="submit-btn" type="submit">提交反馈</button>
           <p class="form-msg" id="form-msg" role="status" aria-live="polite"></p>
-          <p class="privacy-note">联系方式仅用于回访这条反馈的处理进展，不会公开展示；如需删除已提交的反馈，可凭回执编号联系管理员。</p>
         </form>
 
         <div class="receipt" id="receipt" hidden>
@@ -88,7 +78,5 @@
       </section>
     </section>
   </main>
-
-  <footer class="site-foot">反馈雷达 Feedback Radar · 让每一条反馈都被认真对待</footer>
 </body>
 </html>
