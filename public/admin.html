@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex">
+  <title>反馈雷达 · 管理后台</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/radar.css">
+  <script src="/assets/admin.js" defer></script>
+</head>
+<body>
+  <!-- 登录视图 -->
+  <div class="login-view" id="login-view" hidden>
+    <form class="login-card" id="login-form" novalidate>
+      <a class="brand" href="/">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <rect width="64" height="64" rx="16" fill="#17231f"/>
+          <g fill="none" stroke="#7fd6b8" stroke-width="3" stroke-linecap="round">
+            <path d="M14 44a26 26 0 0 1 36 0" opacity=".45"/>
+            <path d="M20 44a19 19 0 0 1 24 0" opacity=".75"/>
+          </g>
+          <circle cx="32" cy="43" r="4.5" fill="#f4f0e6"/>
+          <path d="M32 43 43 22" stroke="#d4553e" stroke-width="3.5" stroke-linecap="round"/>
+          <circle cx="43" cy="22" r="3.2" fill="#d4553e"/>
+        </svg>
+        <span>反馈雷达<small>Feedback Radar</small></span>
+      </a>
+      <h1>登录管理后台</h1>
+      <p>登录后可查看反馈、调整 AI 标签、流转处理状态与导出数据。</p>
+      <div class="field">
+        <label for="login-username">用户名</label>
+        <input id="login-username" type="text" autocomplete="username" value="admin" required>
+      </div>
+      <div class="field">
+        <label for="login-password">密码</label>
+        <input id="login-password" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-ink btn-block" id="login-btn" type="submit">登录</button>
+      <p class="form-msg error" id="login-msg" role="alert"></p>
+    </form>
+  </div>
+
+  <!-- 管理台 -->
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <a class="brand" href="/">
+          <svg viewBox="0 0 64 64" aria-hidden="true">
+            <rect width="64" height="64" rx="16" fill="#17231f"/>
+            <g fill="none" stroke="#7fd6b8" stroke-width="3" stroke-linecap="round">
+              <path d="M14 44a26 26 0 0 1 36 0" opacity=".45"/>
+              <path d="M20 44a19 19 0 0 1 24 0" opacity=".75"/>
+            </g>
+            <circle cx="32" cy="43" r="4.5" fill="#f4f0e6"/>
+            <path d="M32 43 43 22" stroke="#d4553e" stroke-width="3.5" stroke-linecap="round"/>
+            <circle cx="43" cy="22" r="3.2" fill="#d4553e"/>
+          </svg>
+          <span>反馈雷达<small>Feedback Radar</small></span>
+        </a>
+        <div class="topbar-actions">
+          <a class="head-link" href="/" target="_blank" rel="noopener">提交页 ↗</a>
+          <span class="topbar-user" id="who"></span>
+          <button class="btn btn-ghost btn-sm" id="logout-btn" type="button">退出登录</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="admin-wrap">
+      <div class="page-head">
+        <div>
+          <h1>反馈看板</h1>
+          <p id="updated-at">正在加载…</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" id="refresh-btn" type="button">立即刷新</button>
+      </div>
+
+      <div class="kpi-grid" id="kpi-grid">
+        <button class="kpi" data-kpi="all" type="button"><strong id="kpi-all">0</strong><span>全部反馈</span></button>
+        <button class="kpi" data-kpi="new" type="button"><strong id="kpi-new">0</strong><span>待处理</span></button>
+        <button class="kpi" data-kpi="processing" type="button"><strong id="kpi-processing">0</strong><span>处理中</span></button>
+        <button class="kpi" data-kpi="resolved" type="button"><strong id="kpi-resolved">0</strong><span>已解决</span></button>
+        <button class="kpi" data-kpi="high" type="button"><strong id="kpi-high">0</strong><span>高优先未解决</span></button>
+      </div>
+
+      <div class="banner" id="ai-banner" hidden>
+        <span id="ai-banner-text"></span>
+        <button class="btn btn-sm" id="reclassify-all" type="button">重新分类</button>
+      </div>
+
+      <div class="banner info" id="notice" hidden></div>
+
+      <div class="toolbar">
+        <input class="search-input" id="search" type="search" placeholder="搜索内容、摘要、模块、联系方式…" aria-label="搜索反馈">
+        <select id="filter-time" aria-label="时间范围">
+          <option value="">全部时间</option>
+          <option value="24h">最近 24 小时</option>
+          <option value="7d">最近 7 天</option>
+          <option value="30d">最近 30 天</option>
+        </select>
+        <select id="filter-status" aria-label="处理状态">
+          <option value="">全部状态</option>
+          <option value="new">待处理</option>
+          <option value="processing">处理中</option>
+          <option value="resolved">已解决</option>
+          <option value="ignored">已忽略</option>
+        </select>
+        <select id="filter-category" aria-label="反馈类型">
+          <option value="">全部类型</option>
+          <option value="bug">功能故障</option>
+          <option value="feature">新功能</option>
+          <option value="ux">体验优化</option>
+          <option value="question">使用咨询</option>
+          <option value="praise">好评认可</option>
+          <option value="other">其他</option>
+        </select>
+        <select id="filter-sentiment" aria-label="情绪">
+          <option value="">全部情绪</option>
+          <option value="positive">正面</option>
+          <option value="neutral">中性</option>
+          <option value="negative">负面</option>
+        </select>
+        <select id="filter-priority" aria-label="优先级">
+          <option value="">全部优先级</option>
+          <option value="high">高优先</option>
+          <option value="medium">中优先</option>
+          <option value="low">低优先</option>
+        </select>
+        <button class="btn btn-ghost btn-sm" id="export-btn" type="button">导出 CSV</button>
+      </div>
+
+      <div class="list" id="list"></div>
+
+      <div class="pagination" id="pagination" hidden>
+        <button class="btn btn-ghost btn-sm" id="prev-page" type="button">上一页</button>
+        <span id="page-info"></span>
+        <button class="btn btn-ghost btn-sm" id="next-page" type="button">下一页</button>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
